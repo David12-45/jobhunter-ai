@@ -1,0 +1,28 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.secret
+
+# Dependencies & Virtual Environments
+node_modules/
+frontend/node_modules/
+backend/venv/
+venv/
+.venv/
+
+# Build & Cache outputs
+frontend/dist/
+dist/
+build/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.wrangler/
+frontend/.wrangler/
+
+# Temporary / Scratch / OS files
+scratch/
+*.log
+.DS_Store
+Thumbs.db
