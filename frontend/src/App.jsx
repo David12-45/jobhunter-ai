@@ -8,12 +8,12 @@ import VacancyCard from './components/VacancyCard.jsx';
 import VacancyModal from './components/VacancyModal.jsx';
 import { apiFetch } from './apiClient.js';
 import {
-  Sparkles, Briefcase, ArrowUpDown, Wand2, Compass, FileText, TrendingUp, ShieldAlert
+  Sparkles, Briefcase, ArrowUpDown, Wand2, Compass, FileText, TrendingUp, X
 } from 'lucide-react';
 
 const TRACKER_STORAGE_KEY = 'jobhunter_tracked_jobs_v1';
+const RESUME_STORAGE_KEY = 'jobhunter_resume_v1';
 
-// Parse KZT salary figures from hh.kz salary strings to compute market benchmark
 function computeSalaryStats(vacancies) {
   const midpoints = [];
   for (const v of vacancies || []) {
@@ -24,11 +24,8 @@ function computeSalaryStats(vacancies) {
     const nums = rawNums
       .map((n) => parseInt(n.replace(/\s+/g, ''), 10))
       .filter((n) => !isNaN(n) && n >= 80000 && n <= 15000000);
-    if (nums.length >= 2) {
-      midpoints.push(Math.round((nums[0] + nums[1]) / 2));
-    } else if (nums.length === 1) {
-      midpoints.push(nums[0]);
-    }
+    if (nums.length >= 2) midpoints.push(Math.round((nums[0] + nums[1]) / 2));
+    else if (nums.length === 1) midpoints.push(nums[0]);
   }
   if (midpoints.length < 3) return null;
   midpoints.sort((a, b) => a - b);
@@ -40,11 +37,10 @@ function computeSalaryStats(vacancies) {
     : midpoints[midIdx];
 
   return {
-    count: midpoints.length,
     min,
     median,
     max,
-    summaryText: `от ${min.toLocaleString('ru-RU')} ₸, медиана ~${median.toLocaleString('ru-RU')} ₸, до ${max.toLocaleString('ru-RU')} ₸ (по ${midpoints.length} вакансиям)`,
+    summaryText: `от ${min.toLocaleString('ru-RU')} ₸, медиана ~${median.toLocaleString('ru-RU')} ₸, до ${max.toLocaleString('ru-RU')} ₸`,
   };
 }
 
@@ -58,60 +54,74 @@ export default function App() {
   const [hideSuspicious, setHideSuspicious] = useState(false);
   const [areas, setAreas] = useState([]);
 
-  // Discovery mode: 'smart' | 'pivot' | 'resume'
   const [discoveryMode, setDiscoveryMode] = useState('smart');
   const [showTracker, setShowTracker] = useState(false);
 
   const [vacancies, setVacancies] = useState([]);
   const [foundCount, setFoundCount] = useState(0);
   const [filteredOutCount, setFilteredOutCount] = useState(0);
+  const [currentPage, setCurrentPage] = useState(0);
+  const [canLoadMore, setCanLoadMore] = useState(false);
   const [loadingVacancies, setLoadingVacancies] = useState(false);
-  const [autoSearchNotice, setAutoSearchNotice] = useState(null);
+  const [loadingMore, setLoadingMore] = useState(false);
 
-  // Context of current search
+  const [statusNotice, setStatusNotice] = useState(null);
+  const [errorBanner, setErrorBanner] = useState(null);
   const [searchContext, setSearchContext] = useState('');
 
-  // Smart Search state
+  // Smart Search & Pivot state
   const [loadingSmartSearch, setLoadingSmartSearch] = useState(false);
   const [lastSmartIntent, setLastSmartIntent] = useState(null);
-
-  // Career Pivot state
   const [pivotResult, setPivotResult] = useState(null);
   const [loadingPivotAdvice, setLoadingPivotAdvice] = useState(false);
   const [loadingPivotSearch, setLoadingPivotSearch] = useState(false);
 
-  // Resume state
-  const [resumeText, setResumeText] = useState('');
-  const [resumeProfile, setResumeProfile] = useState(null);
+  // Persisted Resume state
+  const [resumeText, setResumeText] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(RESUME_STORAGE_KEY) || 'null');
+      return saved?.text || '';
+    } catch { return ''; }
+  });
+  const [resumeProfile, setResumeProfile] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(RESUME_STORAGE_KEY) || 'null');
+      return saved?.profile || null;
+    } catch { return null; }
+  });
   const [resumeAudit, setResumeAudit] = useState(null);
   const [loadingResume, setLoadingResume] = useState(false);
   const [loadingResumeAudit, setLoadingResumeAudit] = useState(false);
 
-  // Evaluation state
   const [loadingScore, setLoadingScore] = useState(false);
   const [loadingSingleAudit, setLoadingSingleAudit] = useState(false);
   const [loadingCoverLetter, setLoadingCoverLetter] = useState(false);
   const [sortBy, setSortBy] = useState('score');
 
-  // Saved Tracked Jobs
   const [trackedJobs, setTrackedJobs] = useState(() => {
     try {
       const raw = localStorage.getItem(TRACKER_STORAGE_KEY);
       return raw ? JSON.parse(raw) : {};
-    } catch {
-      return {};
-    }
+    } catch { return {}; }
   });
+
+  const [selectedVacancy, setSelectedVacancy] = useState(null);
 
   useEffect(() => {
     try {
       localStorage.setItem(TRACKER_STORAGE_KEY, JSON.stringify(trackedJobs));
-    } catch (e) {
-      console.error(e);
-    }
+    } catch (_) {}
   }, [trackedJobs]);
 
-  const [selectedVacancy, setSelectedVacancy] = useState(null);
+  useEffect(() => {
+    try {
+      if (resumeProfile) {
+        localStorage.setItem(RESUME_STORAGE_KEY, JSON.stringify({ profile: resumeProfile, text: resumeText }));
+      } else {
+        localStorage.removeItem(RESUME_STORAGE_KEY);
+      }
+    } catch (_) {}
+  }, [resumeProfile, resumeText]);
 
   useEffect(() => {
     apiFetch('/api/areas')
@@ -119,45 +129,27 @@ export default function App() {
       .then((data) => setAreas(data))
       .catch((err) => console.error(err));
 
-    handleSearch('Менеджер', '40');
+    const initialQuery = resumeProfile?.primary_search_query || resumeProfile?.target_role || 'Менеджер';
+    setSearchQuery(initialQuery);
+    handleSearch(initialQuery, '40');
   }, []);
 
-  // Tracker handlers
+  // Saved Jobs handlers
   const handleToggleSaveJob = (vacancy) => {
     setTrackedJobs((prev) => {
       const next = { ...prev };
-      if (next[vacancy.id]) {
-        delete next[vacancy.id];
-      } else {
-        next[vacancy.id] = {
-          ...vacancy,
-          trackerStatus: 'saved',
-          note: '',
-          savedAt: new Date().toISOString(),
-        };
-      }
+      if (next[vacancy.id]) delete next[vacancy.id];
+      else next[vacancy.id] = { ...vacancy, trackerStatus: 'saved', note: '', savedAt: new Date().toISOString() };
       return next;
     });
   };
 
   const handleUpdateTrackerStatus = (id, newStatus) => {
-    setTrackedJobs((prev) => {
-      if (!prev[id]) return prev;
-      return {
-        ...prev,
-        [id]: { ...prev[id], trackerStatus: newStatus },
-      };
-    });
+    setTrackedJobs((prev) => prev[id] ? { ...prev, [id]: { ...prev[id], trackerStatus: newStatus } } : prev);
   };
 
   const handleUpdateTrackerNote = (id, note) => {
-    setTrackedJobs((prev) => {
-      if (!prev[id]) return prev;
-      return {
-        ...prev,
-        [id]: { ...prev[id], note },
-      };
-    });
+    setTrackedJobs((prev) => prev[id] ? { ...prev, [id]: { ...prev[id], note } } : prev);
   };
 
   const handleRemoveTrackedJob = (id) => {
@@ -168,10 +160,16 @@ export default function App() {
     });
   };
 
-  // Standard Search
+  // Standard Search with Pagination support
   const handleSearch = async (query = searchQuery, area = selectedArea, overrides = {}) => {
+    const page = overrides.page ?? 0;
+    const append = Boolean(overrides.append);
     setShowTracker(false);
-    setLoadingVacancies(true);
+    setErrorBanner(null);
+
+    if (append) setLoadingMore(true);
+    else setLoadingVacancies(true);
+
     const useRemote = overrides.remote !== undefined ? overrides.remote : remoteOnly;
     const useOnlyWithSalary = overrides.onlyWithSalary !== undefined ? overrides.onlyWithSalary : onlyWithSalary;
     const useExcludeMass = overrides.excludeMass !== undefined ? overrides.excludeMass : excludeMassRoles;
@@ -179,44 +177,57 @@ export default function App() {
     try {
       const res = await apiFetch('/api/search', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: query || 'Менеджер',
-          area: area,
+          area,
           salary: minSalary,
           remote: useRemote,
           only_with_salary: useOnlyWithSalary,
           exclude_mass: useExcludeMass,
+          page,
         }),
       });
       const data = await res.json();
-      const items = data.items || [];
-      setVacancies(items);
-      setFoundCount(data.found || items.length);
-      setFilteredOutCount(data.filtered_out_count || 0);
+      const newItems = data.items || [];
 
-      if (resumeProfile && items.length > 0) {
-        handleBatchScore(items, resumeProfile);
+      setCurrentPage(page);
+      setCanLoadMore(page + 1 < (data.pages || 1) && newItems.length > 0);
+      setFoundCount(data.found || newItems.length);
+
+      if (append) {
+        setFilteredOutCount((prev) => prev + (data.filtered_out_count || 0));
+        setVacancies((prev) => {
+          const seen = new Set(prev.map((v) => v.id));
+          return [...prev, ...newItems.filter((v) => !seen.has(v.id))];
+        });
+      } else {
+        setFilteredOutCount(data.filtered_out_count || 0);
+        setVacancies(newItems);
+        if (resumeProfile && newItems.length > 0) {
+          handleBatchScore(newItems, resumeProfile);
+        }
       }
     } catch (e) {
-      console.error('Search failed:', e);
+      setErrorBanner('Не удалось загрузить вакансии. Попробуйте еще раз.');
     } finally {
       setLoadingVacancies(false);
+      setLoadingMore(false);
     }
   };
 
-  // 1. Smart Natural Language Search
+  // Smart Search
   const handleSmartSearch = async (userPrompt) => {
     setShowTracker(false);
+    setErrorBanner(null);
     setLoadingSmartSearch(true);
     setLoadingVacancies(true);
+    setCanLoadMore(false);
     setSearchContext(`Пожелания кандидата: ${userPrompt}`);
-    setAutoSearchNotice('🪄 Подбираем лучшие вакансии под ваши пожелания и проверяем их надежность...');
+    setStatusNotice('Подбираем и проверяем лучшие вакансии...');
 
     try {
       const res = await apiFetch('/api/smart-search', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           user_query: userPrompt,
           default_area: selectedArea,
@@ -225,67 +236,55 @@ export default function App() {
         }),
       });
       const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || 'Не удалось выполнить умный поиск');
-      }
+      if (!res.ok) throw new Error(data.detail || 'Не удалось выполнить умный поиск');
 
       setLastSmartIntent(data.intent);
-      if (data.intent?.search_queries?.[0]) {
-        setSearchQuery(data.intent.search_queries.join(' / '));
-      }
-      if (data.intent?.applied_area) {
-        setSelectedArea(data.intent.applied_area);
-      }
-      if (typeof data.intent?.applied_remote === 'boolean') {
-        setRemoteOnly(data.intent.applied_remote);
-      }
-      if (data.intent?.applied_salary) {
-        setMinSalary(data.intent.applied_salary);
-      }
+      if (data.intent?.search_queries?.[0]) setSearchQuery(data.intent.search_queries.join(' / '));
+      if (data.intent?.applied_area) setSelectedArea(data.intent.applied_area);
+      if (typeof data.intent?.applied_remote === 'boolean') setRemoteOnly(data.intent.applied_remote);
+      if (data.intent?.applied_salary) setMinSalary(data.intent.applied_salary);
 
       const items = data.items || [];
       setVacancies(items);
       setFoundCount(data.found || items.length);
       setFilteredOutCount(data.filtered_out_count || 0);
       setSortBy('score');
-      setAutoSearchNotice(`✨ Умный поиск завершен: отобрано и проверено ${items.length} лучших вакансий под ваш запрос!`);
+      setStatusNotice(`Подобрано и проверено ${items.length} вакансий под ваш запрос`);
     } catch (e) {
-      alert(e.message);
-      setAutoSearchNotice(null);
+      setErrorBanner(e.message);
+      setStatusNotice(null);
     } finally {
       setLoadingSmartSearch(false);
       setLoadingVacancies(false);
     }
   };
 
-  // 2. Career Pivot Advisor
+  // Career Pivot
   const handleGetPivotAdvice = async (currentRole, wishes) => {
+    setErrorBanner(null);
     setLoadingPivotAdvice(true);
     setDiscoveryMode('pivot');
     try {
       const res = await apiFetch('/api/career-pivot', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           current_role: currentRole,
-          wishes: wishes,
+          wishes,
           resume_profile: resumeProfile,
         }),
       });
       const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || 'Не удалось подобрать направления');
-      }
+      if (!res.ok) throw new Error(data.detail || 'Не удалось подобрать направления');
       setPivotResult(data);
 
       if (data.tracks?.length > 0) {
         const topQueries = data.tracks.slice(0, 3).map((t) => t.hh_query);
         const titles = data.tracks.map((t) => t.role_title).join(', ');
-        const ctx = `Смена профессии из "${currentRole}" на: ${titles}. Сильные навыки: ${(data.core_transferable_skills || []).join(', ')}.`;
-        await handleSearchPivotTrack(topQueries, ctx, 'Рекомендованные профессии для перехода');
+        const ctx = `Смена сферы из "${currentRole}" на: ${titles}.`;
+        await handleSearchPivotTrack(topQueries, ctx, 'Рекомендованные направления');
       }
     } catch (e) {
-      alert(e.message);
+      setErrorBanner(e.message);
     } finally {
       setLoadingPivotAdvice(false);
     }
@@ -293,18 +292,19 @@ export default function App() {
 
   const handleSearchPivotTrack = async (queries, pivotContextStr, labelTitle) => {
     setShowTracker(false);
+    setErrorBanner(null);
     setLoadingPivotSearch(true);
     setLoadingVacancies(true);
+    setCanLoadMore(false);
     setSearchContext(pivotContextStr);
     setSearchQuery(queries.join(' / '));
-    setAutoSearchNotice(`🧭 Ищем и оцениваем вакансии для перехода: ${labelTitle}...`);
+    setStatusNotice(`Ищем вакансии: ${labelTitle}...`);
 
     try {
       const res = await apiFetch('/api/career-pivot/search', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          queries: queries,
+          queries,
           pivot_context: pivotContextStr,
           area: selectedArea,
           remote: remoteOnly,
@@ -321,17 +321,17 @@ export default function App() {
       setFoundCount(data.found || items.length);
       setFilteredOutCount(data.filtered_out_count || 0);
       setSortBy('score');
-      setAutoSearchNotice(`🧭 Найдено и оценено ${items.length} вакансий для перехода (${labelTitle}) с учетом вашего опыта!`);
+      setStatusNotice(`Найдено ${items.length} вакансий (${labelTitle})`);
     } catch (e) {
-      alert(e.message);
-      setAutoSearchNotice(null);
+      setErrorBanner(e.message);
+      setStatusNotice(null);
     } finally {
       setLoadingPivotSearch(false);
       setLoadingVacancies(false);
     }
   };
 
-  // 3. Resume Auto-Search & Audit Pipeline
+  // Resume Pipeline
   const autoSearchAndScoreForResume = async (profile) => {
     if (!profile) return;
     setShowTracker(false);
@@ -351,13 +351,12 @@ export default function App() {
       }
     }
 
-    setAutoSearchNotice(`Подбор вакансий по резюме: «${bestQuery}»...`);
+    setStatusNotice(`Подбираем вакансии по резюме «${bestQuery}»...`);
     setLoadingVacancies(true);
 
     try {
       const res = await apiFetch('/api/search', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: bestQuery,
           area: targetArea,
@@ -365,6 +364,7 @@ export default function App() {
           remote: remoteOnly,
           only_with_salary: onlyWithSalary,
           exclude_mass: excludeMassRoles,
+          page: 0,
         }),
       });
       const data = await res.json();
@@ -372,17 +372,17 @@ export default function App() {
       setVacancies(items);
       setFoundCount(data.found || items.length);
       setFilteredOutCount(data.filtered_out_count || 0);
+      setCurrentPage(0);
+      setCanLoadMore((data.pages || 1) > 1 && items.length > 0);
 
       if (items.length > 0) {
-        setAutoSearchNotice(`Найдено ${data.found || items.length} вакансий. Оцениваем совместимость с вашим резюме...`);
         await handleBatchScore(items, profile);
-        setAutoSearchNotice(`✅ Вакансии подобраны и отсортированы под ваше резюме («${bestQuery}»)!`);
+        setStatusNotice(`Подобрано и оценено под резюме «${bestQuery}»`);
       } else {
-        setAutoSearchNotice(`По запросу «${bestQuery}» вакансий не найдено. Попробуйте изменить фильтры.`);
+        setStatusNotice(`По запросу «${bestQuery}» вакансий не найдено`);
       }
     } catch (e) {
-      console.error('Auto search failed:', e);
-      setAutoSearchNotice(null);
+      setStatusNotice(null);
     } finally {
       setLoadingVacancies(false);
     }
@@ -390,22 +390,20 @@ export default function App() {
 
   const handleAnalyzeResume = async (textToAnalyze = resumeText) => {
     if (!textToAnalyze.trim()) return;
+    setErrorBanner(null);
     setLoadingResume(true);
     setResumeAudit(null);
     try {
       const res = await apiFetch('/api/resume/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ resume_text: textToAnalyze }),
       });
       const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || 'Не удалось проанализировать резюме');
-      }
+      if (!res.ok) throw new Error(data.detail || 'Не удалось проанализировать резюме');
       setResumeProfile(data);
       await autoSearchAndScoreForResume(data);
     } catch (e) {
-      alert(e.message);
+      setErrorBanner(e.message);
     } finally {
       setLoadingResume(false);
     }
@@ -413,50 +411,48 @@ export default function App() {
 
   const handleUploadResumeFile = async (file) => {
     if (!file) return;
+    setErrorBanner(null);
     setLoadingResume(true);
     setResumeAudit(null);
     try {
       const formData = new FormData();
       formData.append('file', file);
-
-      const res = await apiFetch('/api/resume/upload', {
-        method: 'POST',
-        body: formData,
-      });
+      const res = await apiFetch('/api/resume/upload', { method: 'POST', body: formData });
       const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || 'Не удалось прочитать файл резюме');
-      }
+      if (!res.ok) throw new Error(data.detail || 'Не удалось прочитать файл резюме');
 
       setResumeText(data.extracted_text || '');
       setResumeProfile(data.profile);
       await autoSearchAndScoreForResume(data.profile);
       return data;
     } catch (e) {
-      alert(e.message);
+      setErrorBanner(e.message);
       throw e;
     } finally {
       setLoadingResume(false);
     }
   };
 
+  const handleClearResume = () => {
+    setResumeProfile(null);
+    setResumeText('');
+    setResumeAudit(null);
+  };
+
   const handleAuditResume = async () => {
     if (!resumeProfile && !resumeText) return;
+    setErrorBanner(null);
     setLoadingResumeAudit(true);
     try {
       const res = await apiFetch('/api/resume/audit', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          resume_profile: resumeProfile,
-          resume_text: resumeText,
-        }),
+        body: JSON.stringify({ resume_profile: resumeProfile, resume_text: resumeText }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Не удалось проверить резюме');
       setResumeAudit(data);
     } catch (e) {
-      alert(e.message);
+      setErrorBanner(e.message);
     } finally {
       setLoadingResumeAudit(false);
     }
@@ -468,19 +464,13 @@ export default function App() {
     try {
       const res = await apiFetch('/api/score/batch', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          resume_profile: profile,
-          vacancies: vacsToScore,
-        }),
+        body: JSON.stringify({ resume_profile: profile, vacancies: vacsToScore }),
       });
       const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || 'Не удалось оценить вакансии');
+      if (res.ok) {
+        setVacancies(data.items || data.scored_vacancies || vacsToScore);
       }
-      setVacancies(data.items || data.scored_vacancies || vacsToScore);
-    } catch (e) {
-      console.error(e);
+    } catch (_) {
     } finally {
       setLoadingScore(false);
     }
@@ -493,7 +483,6 @@ export default function App() {
     try {
       const res = await apiFetch('/api/score/single', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           resume_profile: resumeProfile,
           vacancy_id: vacancyId,
@@ -514,7 +503,6 @@ export default function App() {
     try {
       const res = await apiFetch('/api/cover-letter', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           resume_profile: resumeProfile,
           vacancy_id: vacancyId,
@@ -530,22 +518,12 @@ export default function App() {
     }
   };
 
-  const suspiciousCount = useMemo(
-    () => vacancies.filter((v) => v.risk_level === 'suspicious').length,
-    [vacancies]
-  );
-
   const displayedVacancies = useMemo(() => {
     const filtered = hideSuspicious
       ? vacancies.filter((v) => v.risk_level !== 'suspicious')
       : vacancies;
 
-    return [...filtered].sort((a, b) => {
-      if (sortBy === 'score') {
-        return (b.ai_score || 0) - (a.ai_score || 0);
-      }
-      return 0;
-    });
+    return [...filtered].sort((a, b) => (sortBy === 'score' ? (b.ai_score || 0) - (a.ai_score || 0) : 0));
   }, [vacancies, hideSuspicious, sortBy]);
 
   const trackedCount = Object.keys(trackedJobs).length;
@@ -588,6 +566,18 @@ export default function App() {
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6">
+        {errorBanner && (
+          <div
+            role="alert"
+            className="mb-4 p-3.5 rounded-2xl bg-rose-950/60 border border-rose-500/40 text-rose-200 text-xs sm:text-sm flex items-center justify-between gap-3"
+          >
+            <span>{errorBanner}</span>
+            <button type="button" onClick={() => setErrorBanner(null)} className="text-rose-300 hover:text-white p-1">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {showTracker ? (
           <JobTrackerView
             trackedJobs={trackedJobs}
@@ -597,49 +587,49 @@ export default function App() {
             onSelectVacancy={(v) => setSelectedVacancy(v)}
           />
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
-            {/* Left Column: 3 Discovery Modes */}
-            <aside className="lg:col-span-5 xl:col-span-4 lg:sticky lg:top-28 space-y-4">
-              <div className="grid grid-cols-3 gap-1.5 bg-slate-900 p-1.5 rounded-2xl border border-slate-800 shadow-lg">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Left Column: 3 Modes */}
+            <aside className="lg:col-span-5 xl:col-span-4 lg:sticky lg:top-20 space-y-3.5">
+              <div className="grid grid-cols-3 gap-1 bg-slate-900 p-1 rounded-2xl border border-slate-800">
                 <button
                   type="button"
                   onClick={() => setDiscoveryMode('smart')}
-                  className={`py-2.5 px-2 rounded-xl text-xs font-bold flex flex-col items-center justify-center gap-1 transition-all ${
+                  className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
                     discoveryMode === 'smart'
-                      ? 'bg-gradient-to-br from-indigo-600 to-purple-600 text-white shadow-md'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                      ? 'bg-indigo-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <Wand2 className="w-4 h-4" />
-                  <span>Умный поиск</span>
+                  <Wand2 className="w-3.5 h-3.5" />
+                  <span>Поиск</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setDiscoveryMode('pivot')}
-                  className={`py-2.5 px-2 rounded-xl text-xs font-bold flex flex-col items-center justify-center gap-1 transition-all ${
+                  className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
                     discoveryMode === 'pivot'
-                      ? 'bg-gradient-to-br from-amber-500 to-orange-600 text-slate-950 shadow-md'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                      ? 'bg-amber-500 text-slate-950 shadow'
+                      : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <Compass className="w-4 h-4" />
-                  <span>Смена сферы</span>
+                  <Compass className="w-3.5 h-3.5" />
+                  <span>Смена</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setDiscoveryMode('resume')}
-                  className={`py-2.5 px-2 rounded-xl text-xs font-bold flex flex-col items-center justify-center gap-1 transition-all relative ${
+                  className={`py-2 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all relative ${
                     discoveryMode === 'resume'
-                      ? 'bg-gradient-to-br from-red-600 to-rose-600 text-white shadow-md'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                      ? 'bg-red-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <FileText className="w-4 h-4" />
-                  <span>По резюме</span>
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Резюме</span>
                   {resumeProfile && (
-                    <span className="absolute top-1.5 right-2 w-2 h-2 rounded-full bg-emerald-400" />
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
                   )}
                 </button>
               </div>
@@ -672,6 +662,7 @@ export default function App() {
                   resumeAudit={resumeAudit}
                   onAnalyzeResume={handleAnalyzeResume}
                   onAuditResume={handleAuditResume}
+                  onClearResume={handleClearResume}
                   onUploadFile={handleUploadResumeFile}
                   onAutoSearch={() => autoSearchAndScoreForResume(resumeProfile)}
                   onBatchScore={() => handleBatchScore()}
@@ -692,109 +683,105 @@ export default function App() {
             </aside>
 
             {/* Right Column: Vacancies Feed */}
-            <section className="lg:col-span-7 xl:col-span-8 space-y-4">
-              {autoSearchNotice && (
-                <div className="p-3.5 rounded-2xl bg-gradient-to-r from-purple-950/60 via-indigo-950/40 to-slate-900 border border-purple-500/40 flex items-center justify-between gap-3 text-xs sm:text-sm text-purple-200 shadow-md shadow-purple-950/30 animate-in fade-in duration-200">
-                  <div className="flex items-center gap-2.5">
-                    <span className="p-1.5 rounded-lg bg-purple-500/20 text-purple-400 shrink-0">
-                      <Sparkles className="w-4 h-4" />
+            <section className="lg:col-span-7 xl:col-span-8 space-y-3.5">
+              {/* Unified compact status & market bar */}
+              <div className="bg-slate-900/80 border border-slate-800/80 rounded-2xl px-4 py-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
+                    <span className="text-slate-400">Вакансий:</span>
+                    <span className="font-extrabold text-white px-2 py-0.5 rounded-lg bg-slate-800">
+                      {foundCount}
                     </span>
-                    <span className="font-semibold text-white">{autoSearchNotice}</span>
+                    {filteredOutCount > 0 && (
+                      <span className="text-[11px] px-2 py-0.5 rounded-lg bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                        Скрыто масс-вакансий: {filteredOutCount}
+                      </span>
+                    )}
+                    {(loadingScore || loadingSmartSearch || loadingPivotSearch) && (
+                      <span className="text-xs text-purple-400 flex items-center gap-1 animate-pulse">
+                        <Sparkles className="w-3.5 h-3.5" /> Оцениваем...
+                      </span>
+                    )}
                   </div>
-                  <button
-                    onClick={() => setAutoSearchNotice(null)}
-                    className="text-purple-400 hover:text-white transition-colors p-1"
-                  >
-                    ✕
-                  </button>
-                </div>
-              )}
 
-              {/* Market Salary Benchmark Bar */}
-              {salaryStats && !loadingVacancies && (
-                <div className="p-3.5 rounded-2xl bg-gradient-to-r from-emerald-950/40 via-slate-900 to-teal-950/30 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm">
-                  <div className="flex items-center gap-2 text-emerald-300 font-bold">
-                    <TrendingUp className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <span>Рынок зарплат по текущему поиску:</span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="px-2.5 py-1 rounded-lg bg-slate-950/80 border border-slate-800 text-slate-300">
-                      Мин: <b className="text-white">{salaryStats.min.toLocaleString('ru-RU')} ₸</b>
-                    </span>
-                    <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
-                      Медиана: <b className="text-white">{salaryStats.median.toLocaleString('ru-RU')} ₸</b>
-                    </span>
-                    <span className="px-2.5 py-1 rounded-lg bg-slate-950/80 border border-slate-800 text-slate-300">
-                      Макс: <b className="text-white">{salaryStats.max.toLocaleString('ru-RU')} ₸</b>
-                    </span>
+                  <div className="flex items-center gap-1.5 text-xs">
+                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                    <select
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value)}
+                      aria-label="Сортировка вакансий"
+                      className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-slate-200 focus:outline-none cursor-pointer"
+                    >
+                      <option value="score">Лучшие сначала</option>
+                      <option value="default">Как на hh.kz</option>
+                    </select>
                   </div>
                 </div>
-              )}
 
-              {/* Feed Status & Sort Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/80 border border-slate-800/80 rounded-2xl px-4 sm:px-5 py-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs sm:text-sm text-slate-400">Найдено на hh.kz:</span>
-                  <span className="font-extrabold text-sm text-white px-2.5 py-0.5 rounded-lg bg-slate-800 border border-slate-700">
-                    {foundCount}
-                  </span>
-                  {filteredOutCount > 0 && (
-                    <span className="text-[11px] px-2 py-0.5 rounded-lg bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-medium">
-                      Отсеяно масс-вакансий: {filteredOutCount}
-                    </span>
-                  )}
-                  {suspiciousCount > 0 && (
-                    <span className="text-[11px] px-2 py-0.5 rounded-lg bg-rose-500/10 text-rose-300 border border-rose-500/20 font-medium flex items-center gap-1">
-                      <ShieldAlert className="w-3 h-3" />
-                      Сомнительных: {suspiciousCount}
-                    </span>
-                  )}
-                  {(loadingScore || loadingSmartSearch || loadingPivotSearch) && (
-                    <span className="text-xs text-purple-400 flex items-center gap-1.5 ml-1 font-medium animate-pulse">
-                      <Sparkles className="w-3.5 h-3.5" /> Проверяем вакансии...
-                    </span>
-                  )}
-                </div>
+                {/* Compact Market Salary Line */}
+                {salaryStats && !loadingVacancies && (
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/70 text-xs text-slate-300">
+                    <TrendingUp className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span className="text-slate-400">Зарплаты:</span>
+                    <span>от <b className="text-white">{salaryStats.min.toLocaleString('ru-RU')} ₸</b></span>
+                    <span className="text-slate-600">•</span>
+                    <span className="text-emerald-300">медиана <b>{salaryStats.median.toLocaleString('ru-RU')} ₸</b></span>
+                    <span className="text-slate-600">•</span>
+                    <span>до <b className="text-white">{salaryStats.max.toLocaleString('ru-RU')} ₸</b></span>
+                  </div>
+                )}
 
-                <div className="flex items-center gap-2 text-xs sm:text-sm">
-                  <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
-                  <span className="text-slate-400">Сортировка:</span>
-                  <select
-                    value={sortBy}
-                    onChange={(e) => setSortBy(e.target.value)}
-                    className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-slate-200 focus:outline-none focus:ring-1 focus:ring-red-500 cursor-pointer"
-                  >
-                    <option value="score">✨ По совместимости (лучшие)</option>
-                    <option value="default">По дате и выдаче hh.kz</option>
-                  </select>
-                </div>
+                {statusNotice && (
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/70 text-xs text-purple-300">
+                    <span className="truncate">{statusNotice}</span>
+                    <button type="button" onClick={() => setStatusNotice(null)} className="text-slate-500 hover:text-white shrink-0">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
               </div>
 
               {loadingVacancies ? (
-                <div className="h-72 rounded-2xl bg-slate-900/40 border border-slate-800 flex flex-col items-center justify-center gap-3 text-slate-400 px-4 text-center">
+                <div className="h-64 rounded-2xl bg-slate-900/40 border border-slate-800 flex flex-col items-center justify-center gap-3 text-slate-400">
                   <div className="w-8 h-8 border-3 border-red-500/30 border-t-red-500 rounded-full animate-spin" />
-                  <span className="text-sm font-medium">Загружаем и проверяем актуальные вакансии с hh.kz...</span>
+                  <span className="text-sm">Загружаем вакансии с hh.kz...</span>
                 </div>
               ) : displayedVacancies.length === 0 ? (
-                <div className="p-10 sm:p-12 text-center rounded-2xl bg-slate-900/40 border border-slate-800 space-y-3">
-                  <Briefcase className="w-10 h-10 text-slate-600 mx-auto" />
-                  <h4 className="text-base font-bold text-slate-300">Подходящих вакансий не осталось</h4>
-                  <p className="text-xs sm:text-sm text-slate-500 max-w-sm mx-auto">
-                    Попробуйте изменить запрос, город или временно отключить строгие фильтры в шапке.
-                  </p>
+                <div className="p-10 text-center rounded-2xl bg-slate-900/40 border border-slate-800 space-y-2">
+                  <Briefcase className="w-9 h-9 text-slate-600 mx-auto" />
+                  <h4 className="text-base font-bold text-slate-300">Вакансий не найдено</h4>
+                  <p className="text-xs text-slate-500">Измените запрос или ослабьте фильтры в шапке.</p>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {displayedVacancies.map((vacancy) => (
-                    <VacancyCard
-                      key={vacancy.id}
-                      vacancy={vacancy}
-                      trackedEntry={trackedJobs[vacancy.id]}
-                      onToggleSave={handleToggleSaveJob}
-                      onSelectVacancy={(v) => setSelectedVacancy(v)}
-                    />
-                  ))}
-                </div>
+                <>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                    {displayedVacancies.map((vacancy) => (
+                      <VacancyCard
+                        key={vacancy.id}
+                        vacancy={vacancy}
+                        trackedEntry={trackedJobs[vacancy.id]}
+                        onToggleSave={handleToggleSaveJob}
+                        onSelectVacancy={(v) => setSelectedVacancy(v)}
+                      />
+                    ))}
+                  </div>
+
+                  {canLoadMore && (
+                    <div className="pt-2 flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => handleSearch(searchQuery, selectedArea, { page: currentPage + 1, append: true })}
+                        disabled={loadingMore}
+                        className="px-6 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 font-bold text-sm border border-slate-700 flex items-center gap-2 transition-all disabled:opacity-50"
+                      >
+                        {loadingMore && (
+                          <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                        )}
+                        <span>{loadingMore ? 'Загружаем...' : 'Показать еще вакансии'}</span>
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </section>
           </div>
@@ -817,11 +804,8 @@ export default function App() {
         />
       )}
 
-      <footer className="mt-auto border-t border-slate-800/80 pt-4 bg-slate-950/90 text-center text-xs text-slate-500 safe-footer-bottom">
-        <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
-          <span>JobHunter — Умный помощник для поиска работы, смены сферы и подготовки к собеседованиям</span>
-          <span className="text-[11px] text-slate-600">Актуальные вакансии hh.kz в реальном времени</span>
-        </div>
+      <footer className="mt-auto border-t border-slate-800/60 pt-3 bg-slate-950/90 text-center text-[11px] text-slate-500 safe-footer-bottom">
+        <span>JobHunter • Актуальные вакансии hh.kz</span>
       </footer>
     </div>
   );
